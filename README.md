@@ -79,8 +79,10 @@ The adapter uses the host-provided redirect URI, state, nonce and group claim.
 It performs bounded HTTPS discovery, PKCE S256, issuer-signature verification
 with key rotation, and checks issuer, audience, authorized party, time claims
 and the host nonce. Discovery endpoints must remain HTTPS on the pinned issuer
-origin; redirects to other destinations are not followed. Provider requests use
-bounded timeouts and response sizes.
+origin; redirects to other destinations are not followed. Provider connections
+are direct (HTTP proxies are not used), and resolved destinations must be
+public unicast addresses outside loopback, private, link-local, multicast and
+reserved ranges. Provider requests use bounded timeouts and response sizes.
 
 Provider qualification requires recorded evidence on a matched candidate with
 dedicated test apps and synthetic users. **Provider qualification results are

@@ -7,7 +7,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -35,9 +37,131 @@ const (
 )
 
 var (
-	errUnavailable           = errors.New("OIDC configuration or discovery unavailable")
-	errProviderResponseLarge = errors.New("OIDC provider response too large")
+	errUnavailable                = errors.New("OIDC configuration or discovery unavailable")
+	errProviderResponseLarge      = errors.New("OIDC provider response too large")
+	errProviderDestinationBlocked = errors.New("OIDC provider destination blocked")
 )
+
+var blockedProviderDestinationRanges = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/128"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001::/23"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("ff00::/8"),
+}
+
+// destinationPolicy validates every provider connection at dial time against
+// resolved addresses so redirects, proxies and DNS answers cannot pivot the
+// adapter into loopback, private, link-local or reserved networks.
+type destinationPolicy struct {
+	allow  func(netip.Addr) bool
+	lookup func(context.Context, string) ([]net.IPAddr, error)
+	dial   func(context.Context, string, string) (net.Conn, error)
+}
+
+func defaultDestinationPolicy() destinationPolicy {
+	dialer := &net.Dialer{Timeout: networkTimeout, KeepAlive: 30 * time.Second}
+	return destinationPolicy{
+		allow:  allowedProviderDestination,
+		lookup: net.DefaultResolver.LookupIPAddr,
+		dial:   dialer.DialContext,
+	}
+}
+
+func allowedProviderDestination(address netip.Addr) bool {
+	if !address.IsValid() || address.Zone() != "" {
+		return false
+	}
+	address = address.Unmap()
+	if !address.IsGlobalUnicast() ||
+		address.IsPrivate() ||
+		address.IsLoopback() ||
+		address.IsLinkLocalUnicast() ||
+		address.IsLinkLocalMulticast() ||
+		address.IsInterfaceLocalMulticast() ||
+		address.IsMulticast() ||
+		address.IsUnspecified() {
+		return false
+	}
+	for _, prefix := range blockedProviderDestinationRanges {
+		if prefix.Contains(address) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p destinationPolicy) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || host == "" || port == "" {
+		return nil, errProviderDestinationBlocked
+	}
+	var candidates []net.IPAddr
+	if parsed := net.ParseIP(host); parsed != nil {
+		candidates = []net.IPAddr{{IP: parsed}}
+	} else {
+		if p.lookup == nil {
+			return nil, errProviderDestinationBlocked
+		}
+		resolved, lookupErr := p.lookup(ctx, host)
+		if lookupErr != nil || len(resolved) == 0 {
+			return nil, errProviderDestinationBlocked
+		}
+		candidates = resolved
+	}
+	allowed := 0
+	var lastErr error
+	for _, candidate := range candidates {
+		if candidate.Zone != "" {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(candidate.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		if p.allow == nil || !p.allow(ip) {
+			continue
+		}
+		allowed++
+		if p.dial == nil {
+			return nil, errProviderDestinationBlocked
+		}
+		connection, dialErr := p.dial(ctx, network, net.JoinHostPort(ip.String(), port))
+		if dialErr == nil {
+			return connection, nil
+		}
+		lastErr = dialErr
+	}
+	if allowed == 0 {
+		return nil, errProviderDestinationBlocked
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errProviderDestinationBlocked
+}
 
 type oidcAdapter struct {
 	pluginsdk.UnimplementedPlugin
@@ -59,7 +183,11 @@ type oidcConfig struct {
 }
 
 func newOIDCAdapter(client *http.Client) *oidcAdapter {
-	p := &oidcAdapter{client: boundedHTTPClient(client), now: time.Now}
+	return newOIDCAdapterWithPolicy(client, defaultDestinationPolicy())
+}
+
+func newOIDCAdapterWithPolicy(client *http.Client, policy destinationPolicy) *oidcAdapter {
+	p := &oidcAdapter{client: boundedHTTPClientWithPolicy(client, policy), now: time.Now}
 	p.attempts.limit = maxAttempts
 	p.attempts.entries = make(map[string]authAttempt)
 	p.loadConfig = p.hostConfig
@@ -78,6 +206,10 @@ func (p *oidcAdapter) operationContext(ctx context.Context) (context.Context, co
 }
 
 func boundedHTTPClient(client *http.Client) *http.Client {
+	return boundedHTTPClientWithPolicy(client, defaultDestinationPolicy())
+}
+
+func boundedHTTPClientWithPolicy(client *http.Client, policy destinationPolicy) *http.Client {
 	if client == nil {
 		client = &http.Client{}
 	}
@@ -88,12 +220,39 @@ func boundedHTTPClient(client *http.Client) *http.Client {
 	clone.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	base := clone.Transport
-	if base == nil {
-		base = http.DefaultTransport
+	var base *http.Transport
+	switch provided := clone.Transport.(type) {
+	case nil:
+		defaultTransport, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			return rejectProviderClientTransport(&clone)
+		}
+		base = defaultTransport.Clone()
+	case *http.Transport:
+		base = provided.Clone()
+	default:
+		return rejectProviderClientTransport(&clone)
 	}
+	// No proxy route is permitted: an environment or caller proxy would hide
+	// the actual destination from the dial-time policy check.
+	base.Proxy = nil
+	base.Dial = nil
+	base.DialTLS = nil
+	base.DialTLSContext = nil
+	base.DialContext = policy.dialContext
 	clone.Transport = &responseLimitTransport{base: base, limit: maxProviderResponseBytes}
 	return &clone
+}
+
+type rejectingRoundTripper struct{}
+
+func (rejectingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errProviderDestinationBlocked
+}
+
+func rejectProviderClientTransport(client *http.Client) *http.Client {
+	client.Transport = rejectingRoundTripper{}
+	return client
 }
 
 type responseLimitTransport struct {

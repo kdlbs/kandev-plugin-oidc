@@ -287,7 +287,8 @@ func (p *oidcAdapter) exchange(
 	if err := idToken.Claims(&tokenClaims); err != nil {
 		return nil, codeInvalidToken
 	}
-	if !validAuthorizedParty(tokenClaims, idToken.Audience, attempt.clientID) {
+	if !validAudience(idToken.Audience, attempt.clientID) ||
+		!validAuthorizedParty(tokenClaims, idToken.Audience, attempt.clientID) {
 		return nil, codeInvalidToken
 	}
 	if !validIssuedAt(tokenClaims, p.currentTime()) {
@@ -453,6 +454,20 @@ func asciiFoldDomain(domain string) string {
 func validSubject(subject string) bool {
 	return subject != "" && len(subject) <= maxOpaqueBytes && utf8.ValidString(subject) &&
 		strings.TrimSpace(subject) != ""
+}
+
+// validAudience enforces the binding's single approved audience independently
+// of azp. OIDC Core 3.1.3.7 requires rejecting untrusted additional audiences.
+func validAudience(audience []string, clientID string) bool {
+	if clientID == "" || len(audience) == 0 {
+		return false
+	}
+	for _, value := range audience {
+		if value != clientID {
+			return false
+		}
+	}
+	return true
 }
 
 func validAuthorizedParty(claims map[string]json.RawMessage, audience []string, clientID string) bool {

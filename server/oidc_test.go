@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -108,8 +109,26 @@ func newOIDCExchangeFixture(t *testing.T) *oidcExchangeFixture {
 	return f
 }
 
+func fixtureDestinationPolicy() destinationPolicy {
+	policy := defaultDestinationPolicy()
+	policy.allow = func(address netip.Addr) bool {
+		return address.IsLoopback() || allowedProviderDestination(address)
+	}
+	return policy
+}
+
 func (f *oidcExchangeFixture) newAdapter() *oidcAdapter {
-	adapter := newOIDCAdapter(f.server.Client())
+	return f.newAdapterWithPolicy(fixtureDestinationPolicy(), false)
+}
+
+func (f *oidcExchangeFixture) newAdapterWithPolicy(policy destinationPolicy, disableKeepAlives bool) *oidcAdapter {
+	client := f.server.Client()
+	if transport, ok := client.Transport.(*http.Transport); ok {
+		cloned := transport.Clone()
+		cloned.DisableKeepAlives = disableKeepAlives
+		client = &http.Client{Transport: cloned}
+	}
+	adapter := newOIDCAdapterWithPolicy(client, policy)
 	adapter.loadConfig = func(context.Context) (oidcConfig, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -694,6 +713,18 @@ func testInvalidTokenAudience(t *testing.T) {
 	runInvalidToken(t, func(f *oidcExchangeFixture) {
 		f.updateClaims(func(c map[string]any) { c["aud"] = "other-client" })
 	})
+	runInvalidToken(t, func(f *oidcExchangeFixture) {
+		f.updateClaims(func(c map[string]any) {
+			c["aud"] = []any{fixtureClientID, "other-client"}
+			c["azp"] = fixtureClientID
+		})
+	})
+	runInvalidToken(t, func(f *oidcExchangeFixture) {
+		f.updateClaims(func(c map[string]any) {
+			c["aud"] = []any{"other-client", fixtureClientID}
+			c["azp"] = fixtureClientID
+		})
+	})
 }
 
 func testInvalidTokenAuthorizedParty(t *testing.T) {
@@ -855,6 +886,7 @@ func testCompleteNonempty(t *testing.T) {
 	f.updateClaims(func(c map[string]any) {
 		delete(c, "email")
 		delete(c, "email_verified")
+		c["azp"] = fixtureClientID
 		c["groups"] = []any{"team", "Team", "team", longGroup}
 	})
 	f.updateUserinfo(func(u map[string]any) {
