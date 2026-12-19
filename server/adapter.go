@@ -48,7 +48,6 @@ var publicProviderIPv6Range = netip.MustParsePrefix("2000::/3")
 var globallyRoutableProviderSpecialRanges = []netip.Prefix{
 	netip.MustParsePrefix("192.0.0.9/32"),
 	netip.MustParsePrefix("192.0.0.10/32"),
-	netip.MustParsePrefix("64:ff9b::/96"),
 	netip.MustParsePrefix("2001:1::1/128"),
 	netip.MustParsePrefix("2001:1::2/128"),
 	netip.MustParsePrefix("2001:1::3/128"),
@@ -77,6 +76,7 @@ var blockedProviderDestinationRanges = []netip.Prefix{
 	netip.MustParsePrefix("240.0.0.0/4"),
 	netip.MustParsePrefix("::/128"),
 	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("64:ff9b::/96"),
 	netip.MustParsePrefix("64:ff9b:1::/48"),
 	netip.MustParsePrefix("100::/64"),
 	netip.MustParsePrefix("100:0:0:1::/64"),
@@ -140,17 +140,34 @@ func allowedProviderDestination(address netip.Addr) bool {
 	return true
 }
 
-func nextDialAttemptContext(ctx context.Context, remaining int) (context.Context, context.CancelFunc) {
+type dialDeadlineKey struct{}
+
+func effectiveDialDeadline(ctx context.Context) (time.Time, bool) {
+	if deadline, ok := ctx.Deadline(); ok {
+		return deadline, true
+	}
+	deadline, ok := ctx.Value(dialDeadlineKey{}).(time.Time)
+	return deadline, ok && !deadline.IsZero()
+}
+
+func nextDialAttemptContext(
+	ctx context.Context, deadline time.Time, hasDeadline bool, remaining int,
+) (context.Context, context.CancelFunc) {
 	if remaining <= 1 {
+		if hasDeadline {
+			return context.WithDeadline(ctx, deadline)
+		}
 		return ctx, func() {}
 	}
-	budget := networkTimeout / time.Duration(remaining)
-	if deadline, ok := ctx.Deadline(); ok {
+	var budget time.Duration
+	if hasDeadline {
 		left := time.Until(deadline)
 		if left <= 0 {
-			return ctx, func() {}
+			return context.WithDeadline(ctx, deadline)
 		}
 		budget = left / time.Duration(remaining)
+	} else {
+		budget = networkTimeout / time.Duration(remaining)
 	}
 	if budget <= 0 {
 		budget = time.Millisecond
@@ -197,12 +214,18 @@ func (p destinationPolicy) dialContext(ctx context.Context, network, address str
 	if p.dial == nil {
 		return nil, errProviderDestinationBlocked
 	}
+	deadline, hasDeadline := effectiveDialDeadline(ctx)
 	var lastErr error
 	for index, ip := range approved {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		attemptCtx, cancel := nextDialAttemptContext(ctx, len(approved)-index)
+		if hasDeadline && !time.Now().Before(deadline) {
+			return nil, context.DeadlineExceeded
+		}
+		attemptCtx, cancel := nextDialAttemptContext(
+			ctx, deadline, hasDeadline, len(approved)-index,
+		)
 		connection, dialErr := p.dial(
 			attemptCtx,
 			network,
@@ -217,10 +240,20 @@ func (p destinationPolicy) dialContext(ctx context.Context, network, address str
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if hasDeadline && !time.Now().Before(deadline) {
+		return nil, context.DeadlineExceeded
+	}
 	if lastErr != nil {
 		return nil, lastErr
 	}
 	return nil, errProviderDestinationBlocked
+}
+
+func withDialDeadline(ctx context.Context) context.Context {
+	if deadline, ok := ctx.Deadline(); ok {
+		return context.WithValue(ctx, dialDeadlineKey{}, deadline)
+	}
+	return ctx
 }
 
 type oidcAdapter struct {
@@ -321,7 +354,13 @@ type responseLimitTransport struct {
 }
 
 func (t *responseLimitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	response, err := t.base.RoundTrip(req)
+	// net/http detaches cancellation/deadlines before dialing while retaining
+	// context values, so carry the effective request deadline as a value.
+	request := req
+	if _, ok := req.Context().Deadline(); ok {
+		request = req.WithContext(withDialDeadline(req.Context()))
+	}
+	response, err := t.base.RoundTrip(request)
 	if err != nil {
 		return nil, err
 	}

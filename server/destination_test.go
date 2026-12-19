@@ -25,7 +25,6 @@ func TestAllowedProviderDestination(t *testing.T) {
 		"::ffff:93.184.216.34",
 		"192.0.0.9",
 		"192.0.0.10",
-		"64:ff9b::1",
 		"2001:1::1",
 		"2001:1::2",
 		"2001:1::3",
@@ -43,7 +42,7 @@ func TestAllowedProviderDestination(t *testing.T) {
 		"0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254",
 		"172.16.0.1", "192.0.0.1", "192.0.2.1", "192.88.99.1", "192.168.1.1",
 		"198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "240.0.0.1",
-		"255.255.255.255", "::", "::1", "64:ff9b:1::1", "100::1", "100:0:0:1::1",
+		"255.255.255.255", "::", "::1", "64:ff9b::1", "64:ff9b:1::1", "100::1", "100:0:0:1::1",
 		"2001::1", "2001:2::1", "2001:10::1", "2001:db8::1", "2002::1",
 		"3fff::1", "3fff:fff::1", "4000::1", "5f00::1", "fc00::1", "fe80::1",
 		"fec0::1", "ff02::1", "::ffff:127.0.0.1", "fe80::1%eth0",
@@ -146,6 +145,77 @@ func TestDestinationPolicyFallsBackBeforeDeadline(t *testing.T) {
 		net.JoinHostPort(first.String(), "443"),
 		net.JoinHostPort(second.String(), "443"),
 	}, called)
+}
+
+func TestHTTPClientFallsBackFromStalledAddress(t *testing.T) {
+	for _, testCase := range []struct {
+		name      string
+		waitFirst bool
+	}{
+		{name: "immediate_failure"},
+		{name: "first_address_stalls", waitFirst: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			var requests atomic.Int32
+			provider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(provider.Close)
+			_, port, err := net.SplitHostPort(provider.Listener.Addr().String())
+			require.NoError(t, err)
+
+			first := net.ParseIP("2606:2800:220:1:248:1893:25c8:1946")
+			second := net.ParseIP("93.184.216.34")
+			policy := defaultDestinationPolicy()
+			policy.lookup = func(_ context.Context, host string) ([]net.IPAddr, error) {
+				if host != "example.com" {
+					return nil, errProviderDestinationBlocked
+				}
+				return []net.IPAddr{{IP: first}, {IP: second}}, nil
+			}
+			var firstStarted, secondStarted atomic.Int32
+			cleanup := make(chan struct{})
+			t.Cleanup(func() { close(cleanup) })
+			fixtureDial := policy.dial
+			policy.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+				switch address {
+				case net.JoinHostPort(first.String(), port):
+					firstStarted.Add(1)
+					if testCase.waitFirst {
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-cleanup:
+							return nil, errProviderDestinationBlocked
+						}
+					}
+					return nil, errors.New("simulated route unavailable")
+				case net.JoinHostPort(second.String(), port):
+					secondStarted.Add(1)
+					return fixtureDial(ctx, network, provider.Listener.Addr().String())
+				default:
+					return nil, errProviderDestinationBlocked
+				}
+			}
+
+			client := boundedHTTPClientWithPolicy(provider.Client(), policy)
+			t.Cleanup(client.CloseIdleConnections)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			request, err := http.NewRequestWithContext(
+				ctx, http.MethodGet, "https://"+net.JoinHostPort("example.com", port), nil,
+			)
+			require.NoError(t, err)
+			response, err := client.Do(request)
+			require.NoError(t, err, "fallback should reach the second approved address within the HTTP request deadline")
+			defer response.Body.Close()
+			require.Equal(t, http.StatusNoContent, response.StatusCode)
+			require.EqualValues(t, 1, firstStarted.Load())
+			require.EqualValues(t, 1, secondStarted.Load())
+			require.EqualValues(t, 1, requests.Load())
+		})
+	}
 }
 
 func TestProviderClientEnforcesDestinationPolicyAcrossRequests(t *testing.T) {
