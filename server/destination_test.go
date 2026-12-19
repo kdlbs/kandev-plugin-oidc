@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -20,7 +21,19 @@ func TestAllowedProviderDestination(t *testing.T) {
 	for _, value := range []string{
 		"93.184.216.34",
 		"2606:2800:220:1:248:1893:25c8:1946",
+		"2001:4860:4860::8888",
 		"::ffff:93.184.216.34",
+		"192.0.0.9",
+		"192.0.0.10",
+		"64:ff9b::1",
+		"2001:1::1",
+		"2001:1::2",
+		"2001:1::3",
+		"2001:3::1",
+		"2001:4:112::1",
+		"2001:20::1",
+		"2001:30::1",
+		"2620:4f:8000::1",
 	} {
 		address, err := netip.ParseAddr(value)
 		require.NoError(t, err)
@@ -30,9 +43,10 @@ func TestAllowedProviderDestination(t *testing.T) {
 		"0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254",
 		"172.16.0.1", "192.0.0.1", "192.0.2.1", "192.88.99.1", "192.168.1.1",
 		"198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "240.0.0.1",
-		"255.255.255.255", "::", "::1", "64:ff9b::1", "100::1", "2001::1",
-		"2001:db8::1", "2002::1", "fc00::1", "fe80::1", "ff02::1",
-		"::ffff:127.0.0.1", "fe80::1%eth0",
+		"255.255.255.255", "::", "::1", "64:ff9b:1::1", "100::1", "100:0:0:1::1",
+		"2001::1", "2001:2::1", "2001:10::1", "2001:db8::1", "2002::1",
+		"3fff::1", "3fff:fff::1", "4000::1", "5f00::1", "fc00::1", "fe80::1",
+		"fec0::1", "ff02::1", "::ffff:127.0.0.1", "fe80::1%eth0",
 	} {
 		address, err := netip.ParseAddr(value)
 		require.NoError(t, err)
@@ -100,6 +114,38 @@ func TestDestinationPolicyDial(t *testing.T) {
 		require.Error(t, err, "expected denied destination %s", address)
 	}
 	require.Len(t, dialed, before)
+}
+
+func TestDestinationPolicyFallsBackBeforeDeadline(t *testing.T) {
+	first := net.ParseIP("2606:2800:220:1:248:1893:25c8:1946")
+	second := net.ParseIP("93.184.216.34")
+	policy := defaultDestinationPolicy()
+	policy.lookup = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: first}, {IP: second}}, nil
+	}
+	var called []string
+	policy.dial = func(ctx context.Context, _ string, address string) (net.Conn, error) {
+		called = append(called, address)
+		if address == net.JoinHostPort(first.String(), "443") {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		client, server := net.Pipe()
+		_ = server.Close()
+		return client, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	connection, err := policy.dialContext(ctx, "tcp", "provider-fixture.invalid:443")
+	require.NoError(t, err, "a usable approved address should be tried within the shared deadline")
+	_ = connection.Close()
+	require.Equal(t, []string{
+		net.JoinHostPort(first.String(), "443"),
+		net.JoinHostPort(second.String(), "443"),
+	}, called)
 }
 
 func TestProviderClientEnforcesDestinationPolicyAcrossRequests(t *testing.T) {

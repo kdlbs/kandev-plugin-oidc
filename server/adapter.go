@@ -42,6 +42,23 @@ var (
 	errProviderDestinationBlocked = errors.New("OIDC provider destination blocked")
 )
 
+var publicProviderIPv6Range = netip.MustParsePrefix("2000::/3")
+
+// Globally reachable special-purpose allocations from the IANA registries.
+var globallyRoutableProviderSpecialRanges = []netip.Prefix{
+	netip.MustParsePrefix("192.0.0.9/32"),
+	netip.MustParsePrefix("192.0.0.10/32"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("2001:1::1/128"),
+	netip.MustParsePrefix("2001:1::2/128"),
+	netip.MustParsePrefix("2001:1::3/128"),
+	netip.MustParsePrefix("2001:3::/32"),
+	netip.MustParsePrefix("2001:4:112::/48"),
+	netip.MustParsePrefix("2001:20::/28"),
+	netip.MustParsePrefix("2001:30::/28"),
+	netip.MustParsePrefix("2620:4f:8000::/48"),
+}
+
 var blockedProviderDestinationRanges = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("10.0.0.0/8"),
@@ -60,14 +77,17 @@ var blockedProviderDestinationRanges = []netip.Prefix{
 	netip.MustParsePrefix("240.0.0.0/4"),
 	netip.MustParsePrefix("::/128"),
 	netip.MustParsePrefix("::1/128"),
-	netip.MustParsePrefix("64:ff9b::/96"),
 	netip.MustParsePrefix("64:ff9b:1::/48"),
 	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("100:0:0:1::/64"),
 	netip.MustParsePrefix("2001::/23"),
 	netip.MustParsePrefix("2001:db8::/32"),
 	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("3fff::/20"),
+	netip.MustParsePrefix("5f00::/16"),
 	netip.MustParsePrefix("fc00::/7"),
 	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("fec0::/10"),
 	netip.MustParsePrefix("ff00::/8"),
 }
 
@@ -104,12 +124,38 @@ func allowedProviderDestination(address netip.Addr) bool {
 		address.IsUnspecified() {
 		return false
 	}
+	for _, prefix := range globallyRoutableProviderSpecialRanges {
+		if prefix.Contains(address) {
+			return true
+		}
+	}
+	if address.Is6() && !publicProviderIPv6Range.Contains(address) {
+		return false
+	}
 	for _, prefix := range blockedProviderDestinationRanges {
 		if prefix.Contains(address) {
 			return false
 		}
 	}
 	return true
+}
+
+func nextDialAttemptContext(ctx context.Context, remaining int) (context.Context, context.CancelFunc) {
+	if remaining <= 1 {
+		return ctx, func() {}
+	}
+	budget := networkTimeout / time.Duration(remaining)
+	if deadline, ok := ctx.Deadline(); ok {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return ctx, func() {}
+		}
+		budget = left / time.Duration(remaining)
+	}
+	if budget <= 0 {
+		budget = time.Millisecond
+	}
+	return context.WithTimeout(ctx, budget)
 }
 
 func (p destinationPolicy) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -130,8 +176,7 @@ func (p destinationPolicy) dialContext(ctx context.Context, network, address str
 		}
 		candidates = resolved
 	}
-	allowed := 0
-	var lastErr error
+	approved := make([]netip.Addr, 0, len(candidates))
 	for _, candidate := range candidates {
 		if candidate.Zone != "" {
 			continue
@@ -144,18 +189,33 @@ func (p destinationPolicy) dialContext(ctx context.Context, network, address str
 		if p.allow == nil || !p.allow(ip) {
 			continue
 		}
-		allowed++
-		if p.dial == nil {
-			return nil, errProviderDestinationBlocked
+		approved = append(approved, ip)
+	}
+	if len(approved) == 0 {
+		return nil, errProviderDestinationBlocked
+	}
+	if p.dial == nil {
+		return nil, errProviderDestinationBlocked
+	}
+	var lastErr error
+	for index, ip := range approved {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		connection, dialErr := p.dial(ctx, network, net.JoinHostPort(ip.String(), port))
+		attemptCtx, cancel := nextDialAttemptContext(ctx, len(approved)-index)
+		connection, dialErr := p.dial(
+			attemptCtx,
+			network,
+			net.JoinHostPort(ip.String(), port),
+		)
+		cancel()
 		if dialErr == nil {
 			return connection, nil
 		}
 		lastErr = dialErr
 	}
-	if allowed == 0 {
-		return nil, errProviderDestinationBlocked
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if lastErr != nil {
 		return nil, lastErr
