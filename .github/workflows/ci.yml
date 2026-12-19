@@ -1,14 +1,36 @@
-name: CI
+name: Development verification
 on: pull_request
 permissions:
   contents: read
+concurrency:
+  group: oidc-development-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+env:
+  GOWORK: "off"
+  OIDC_CORE_SDK_COMMIT: 2414ef406edbf9efdad0f32394a96f1385e61e52
+  OIDC_CORE_SDK_TREE: 1210d553e62977f38a6c7df9581153273931c180
+  OIDC_TOOLING_REF: 2414ef406edbf9efdad0f32394a96f1385e61e52
+  OIDC_SDK_IDENTITY: development-source-2414ef406edb
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Checkout plugin source commit
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+      - name: Checkout approved core SDK and tooling commit
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          repository: kdlbs/kandev
+          ref: ${{ env.OIDC_CORE_SDK_COMMIT }}
+          path: .oidc-core
+          persist-credentials: false
+          sparse-checkout: |
+            apps/backend
+            pluginsdk
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
@@ -16,6 +38,232 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Verify source pins and prepare isolated workspace
+        env:
+          PLUGIN_SHA: ${{ github.event.pull_request.head.sha }}
+          CORE_CHECKOUT: ${{ github.workspace }}/.oidc-core
+          WORKSPACE_DIR: ${{ runner.temp }}/oidc-dev
+        run: |
+          set -euo pipefail
+          [[ "$PLUGIN_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$PLUGIN_SHA"
+          test "$(cat .kandev-tooling-ref)" = "$OIDC_TOOLING_REF"
+          test "$OIDC_TOOLING_REF" = "$OIDC_CORE_SDK_COMMIT"
+          test "$(git -C "$CORE_CHECKOUT" rev-parse HEAD)" = "$OIDC_CORE_SDK_COMMIT"
+          test "$(git -C "$CORE_CHECKOUT" rev-parse HEAD:pluginsdk)" = "$OIDC_CORE_SDK_TREE"
+          test -z "$(git -C "$CORE_CHECKOUT" status --porcelain -- pluginsdk)"
+          test ! -e go.work
+          test -z "$(git status --porcelain --untracked-files=no)"
+          mkdir -p "$WORKSPACE_DIR"
+          cat > "$WORKSPACE_DIR/go.work" <<EOF
+          go 1.26.0
+
+          use (
+            $GITHUB_WORKSPACE
+            $CORE_CHECKOUT/pluginsdk
+          )
+          EOF
+          resolved="$(GOWORK="$WORKSPACE_DIR/go.work" go list -m -f '{{.Dir}}' github.com/kdlbs/kandev/pluginsdk)"
+          test "$resolved" = "$CORE_CHECKOUT/pluginsdk"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          printf 'OIDC_WORKSPACE=%s\n' "$WORKSPACE_DIR/go.work" >> "$GITHUB_ENV"
+          printf 'OIDC_KANDEV_TOOLING=%s\n' "$CORE_CHECKOUT/apps/backend" >> "$GITHUB_ENV"
+          printf 'PLUGIN_SHA=%s\n' "$PLUGIN_SHA" >> "$GITHUB_ENV"
       - run: npm ci --ignore-scripts
-      - run: go mod tidy && git diff --exit-code -- go.mod go.sum
-      - run: make check-format vet test build
+      - name: Formatting, vet and build
+        env:
+          GOWORK: ${{ runner.temp }}/oidc-dev/go.work
+        run: |
+          set -euo pipefail
+          make check-format vet build
+      - name: Protocol result gate and negative controls
+        env:
+          GOWORK: ${{ runner.temp }}/oidc-dev/go.work
+          OIDC_TEST_REPORT: ${{ runner.temp }}/oidc-protocol.jsonl
+          OIDC_PROTOCOL_EVIDENCE_DIR: ${{ runner.temp }}/oidc-evidence
+          PLUGIN_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$OIDC_PROTOCOL_EVIDENCE_DIR"
+          package="$(go list -f '{{.ImportPath}}' ./server)"
+          go test -trimpath -count=1 -json -run '^TestOIDCExchange$' ./server > "$OIDC_TEST_REPORT"
+          node scripts/verify-oidc-results.mjs --package "$package" --jsonl "$OIDC_TEST_REPORT" \
+            --report "$OIDC_PROTOCOL_EVIDENCE_DIR/protocol.json" \
+            --commit "$PLUGIN_SHA" --sdk "$OIDC_SDK_IDENTITY"
+          go test -trimpath -count=1 -json -run '^$' ./server > "$OIDC_TEST_REPORT.no-match"
+          if node scripts/verify-oidc-results.mjs --package "$package" --jsonl "$OIDC_TEST_REPORT.no-match" \
+            --report "$OIDC_PROTOCOL_EVIDENCE_DIR/no-match.json" \
+            --commit "$PLUGIN_SHA" --sdk "$OIDC_SDK_IDENTITY"; then
+            printf '%s\n' 'Protocol verifier accepted a no-match run' >&2
+            exit 1
+          fi
+          node --input-type=module - "$OIDC_PROTOCOL_EVIDENCE_DIR/no-match.json" <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+
+          const report = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          assert.equal(report.ok, false);
+          assert.ok(report.errors.includes('missing_root'));
+          JS
+          node --input-type=module - "$OIDC_TEST_REPORT" "$OIDC_PROTOCOL_EVIDENCE_DIR" "$PLUGIN_SHA" "$OIDC_SDK_IDENTITY" <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          import { verifyJsonl } from './scripts/verify-oidc-results.mjs';
+
+          const [jsonlPath, dir, commit, sdk] = process.argv.slice(2);
+          const events = readFileSync(jsonlPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+          const packageName = events.find((event) => typeof event.Package === 'string')?.Package ?? '';
+          assert.ok(packageName);
+          const packagePassIndex = events.findLastIndex(
+            (event) => event.Action === 'pass' && !Object.prototype.hasOwnProperty.call(event, 'Test'),
+          );
+          assert.ok(packagePassIndex >= 0);
+          const malformed = events.map((event, index) => (
+            index === packagePassIndex ? { ...event, Test: 3 } : event
+          ));
+          const malformedReport = verifyJsonl(
+            `${malformed.map((event) => JSON.stringify(event)).join('\n')}\n`,
+            { packageName, commit, sdk },
+          );
+          assert.equal(malformedReport.ok, false);
+          assert.ok(malformedReport.errors.includes('invalid_test_shape'));
+          writeFileSync(join(dir, 'negative-malformed-package-pass.json'), `${JSON.stringify(malformedReport, null, 2)}\n`);
+          const invalidAction = [...events, {
+            Time: new Date().toISOString(), Package: packageName, Action: 'invalid', Test: 'TestOIDCExchange',
+          }];
+          const invalidActionReport = verifyJsonl(
+            `${invalidAction.map((event) => JSON.stringify(event)).join('\n')}\n`,
+            { packageName, commit, sdk },
+          );
+          assert.equal(invalidActionReport.ok, false);
+          assert.ok(invalidActionReport.errors.includes('invalid_action'));
+          writeFileSync(join(dir, 'negative-invalid-action.json'), `${JSON.stringify(invalidActionReport, null, 2)}\n`);
+          JS
+      - name: Final-source race suite
+        env:
+          GOWORK: ${{ runner.temp }}/oidc-dev/go.work
+          OIDC_PROTOCOL_EVIDENCE_DIR: ${{ runner.temp }}/oidc-evidence
+        run: |
+          set -euo pipefail
+          go test -trimpath -race -count=1 ./...
+          printf 'passed\n' > "$OIDC_PROTOCOL_EVIDENCE_DIR/race.txt"
+      - name: Node checker, manifest and workflow tests
+        env:
+          OIDC_PROTOCOL_EVIDENCE_DIR: ${{ runner.temp }}/oidc-evidence
+        run: |
+          set -euo pipefail
+          node --test scripts/*.test.mjs
+          printf 'passed\n' > "$OIDC_PROTOCOL_EVIDENCE_DIR/node-tests.txt"
+      - name: Validate development-only archive
+        id: archive
+        env:
+          GOWORK: ${{ runner.temp }}/oidc-dev/go.work
+          KANDEV_TOOLING: ${{ github.workspace }}/.oidc-core/apps/backend
+          OIDC_PROTOCOL_EVIDENCE_DIR: ${{ runner.temp }}/oidc-evidence
+        run: |
+          set -euo pipefail
+          make verify-test-package KANDEV_TOOLING="$KANDEV_TOOLING"
+          archive="$(pwd)/$(make -s validation-package-file)"
+          test -f "$archive"
+          version="$(awk '$1 == "version:" {gsub(/"/, "", $2); print $2}' manifest.yaml)"
+          verifier="$(cd "$KANDEV_TOOLING" && GOWORK=off go run -trimpath ./cmd/plugin-package-verify \
+            -archive "$archive" -expected-kind plugin \
+            -expected-id kandev-plugin-oidc -expected-version "$version")"
+          printf '%s\n' "$verifier" > "$OIDC_PROTOCOL_EVIDENCE_DIR/package-verifier.json"
+          upload_dir="$RUNNER_TEMP/oidc-development-validation"
+          node scripts/prepare-validation-upload.mjs \
+            --archive "$archive" \
+            --verifier "$OIDC_PROTOCOL_EVIDENCE_DIR/package-verifier.json" \
+            --expected-version "$version" \
+            --destination-dir "$upload_dir" \
+            --evidence-dir "$OIDC_PROTOCOL_EVIDENCE_DIR" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Bind digest-bound sanitized evidence
+        env:
+          PLUGIN_SHA: ${{ github.event.pull_request.head.sha }}
+          OIDC_PROTOCOL_EVIDENCE_DIR: ${{ runner.temp }}/oidc-evidence
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'JS'
+          import { createHash } from 'node:crypto';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+
+          const dir = process.env.OIDC_PROTOCOL_EVIDENCE_DIR;
+          const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
+          const evidenceFiles = [
+            'protocol.json', 'no-match.json', 'negative-malformed-package-pass.json',
+            'negative-invalid-action.json', 'package-verifier.json', 'archive.sha256',
+            'archive.name', 'archive.metrics.json', 'race.txt', 'node-tests.txt',
+          ];
+          const reportHashes = Object.fromEntries(
+            evidenceFiles.map((name) => [name, sha256(join(dir, name))]),
+          );
+          const readReport = (name) => JSON.parse(readFileSync(join(dir, name), 'utf8'));
+          const protocol = readReport('protocol.json');
+          const noMatch = readReport('no-match.json');
+          const malformed = readReport('negative-malformed-package-pass.json');
+          const invalidAction = readReport('negative-invalid-action.json');
+          if (!protocol.ok || noMatch.ok || malformed.ok || invalidAction.ok) {
+            throw new Error('evidence verdict mismatch');
+          }
+          if (!noMatch.errors?.includes('missing_root')) throw new Error('missing_root absent');
+          const archiveSha = readFileSync(join(dir, 'archive.sha256'), 'utf8').trim();
+          const archiveName = readFileSync(join(dir, 'archive.name'), 'utf8').trim();
+          const archiveMetrics = readReport('archive.metrics.json');
+          const manifest = {
+            schema: 1,
+            kind: 'development-source-pin-validation',
+            repository: process.env.GITHUB_REPOSITORY,
+            plugin_sha: process.env.PLUGIN_SHA,
+            core_sdk_commit: process.env.OIDC_CORE_SDK_COMMIT,
+            core_sdk_tree: process.env.OIDC_CORE_SDK_TREE,
+            tooling_ref: process.env.OIDC_TOOLING_REF,
+            sdk_identity: process.env.OIDC_SDK_IDENTITY,
+            isolated_gowork: 'runner-temp-workspace',
+            archive: {
+              name: archiveName,
+              sha256: archiveSha,
+              compressed_bytes: archiveMetrics.compressed_bytes,
+              uncompressed_payload_bytes: archiveMetrics.uncompressed_payload_bytes,
+              largest_regular_file_bytes: archiveMetrics.largest_regular_file_bytes,
+              regular_file_count: archiveMetrics.regular_file_count,
+              release_size_limits: {
+                promotion_client_max_bytes: archiveMetrics.promotion_client_max_bytes,
+                compressed_within_promotion_client_cap: archiveMetrics.compressed_within_promotion_client_cap,
+                pkgtar_max_package_file_bytes: archiveMetrics.pkgtar_max_package_file_bytes,
+                pkgtar_max_package_total_bytes: archiveMetrics.pkgtar_max_package_total_bytes,
+                largest_file_within_pkgtar_limit: archiveMetrics.largest_file_within_pkgtar_limit,
+                uncompressed_payload_within_pkgtar_limit: archiveMetrics.uncompressed_payload_within_pkgtar_limit,
+                release_size_limits_met: archiveMetrics.release_size_limits_met,
+                release_scope: archiveMetrics.release_scope,
+              },
+            },
+            protocol_reports: {
+              protocol: { ok: protocol.ok, required_count: protocol.required.length, errors: protocol.errors },
+              no_match: { ok: noMatch.ok, errors: noMatch.errors },
+              malformed_package_pass: { ok: malformed.ok, errors: malformed.errors },
+              invalid_action: { ok: invalidAction.ok, errors: invalidAction.errors },
+            },
+            sanitized_evidence_sha256: reportHashes,
+            checks: { node_tests: 'passed', race: 'passed', development_archive_verified: true },
+          };
+          const manifestPath = join(dir, 'evidence.json');
+          writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+          const manifestSha = sha256(manifestPath);
+          writeFileSync(join(dir, 'evidence.sha256'), `${manifestSha}  evidence.json\n`, { mode: 0o600 });
+          console.log(`evidence_sha256=${manifestSha}`);
+          JS
+      - name: Upload sanitized development evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: oidc-development-evidence-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/oidc-evidence/
+          if-no-files-found: error
+      - name: Upload development validation archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: oidc-development-validation-${{ github.event.pull_request.head.sha }}
+          path: ${{ steps.archive.outputs.upload_archive }}
+          if-no-files-found: error
