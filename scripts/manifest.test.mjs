@@ -86,6 +86,7 @@ test("development packaging is separate from production release controls", () =>
   assert.ok(makefile.includes("check-release-workspace:"));
   assert.ok(makefile.includes("go env GOWORK"));
   assert.ok(makefile.includes("local Go module replacements"));
+  assert.equal((makefile.match(/cp manifest\.yaml LICENSE "\$\$stage\/"/g) ?? []).length, 2);
   assert.match(makefile, /GOARCH="\$\$\{platform#\*-\}" GOWORK=off \\\n\s+go build -trimpath/);
   const devSection = makefile.slice(
     makefile.indexOf("verify-test-package:"),

@@ -43,7 +43,7 @@ check-release-workspace:
 package package-host: check-release-workspace check-tooling check-floor
 	@set -eu; \
 		stage="$$(mktemp -d)"; trap 'rm -rf "$$stage"' EXIT; \
-		mkdir "$$stage/server"; cp manifest.yaml "$$stage/"; \
+		mkdir "$$stage/server"; cp manifest.yaml LICENSE "$$stage/"; \
 		if [ "$@" = package-host ]; then \
 			platforms="$$(go env GOOS)-$$(go env GOARCH)"; host='-platform-only'; \
 		else \
@@ -68,7 +68,7 @@ verify-package-host: package-host
 verify-test-package: check-tooling
 	@set -eu; \
 		stage="$$(mktemp -d)"; trap 'rm -rf "$$stage"' EXIT; \
-		mkdir "$$stage/server" "$$stage/verify"; cp manifest.yaml "$$stage/"; \
+		mkdir "$$stage/server" "$$stage/verify"; cp manifest.yaml LICENSE "$$stage/"; \
 		for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64; do \
 			ext=''; [ "$${platform%-*}" != windows ] || ext='.exe'; \
 			CGO_ENABLED=0 GOOS="$${platform%-*}" GOARCH="$${platform#*-}" \

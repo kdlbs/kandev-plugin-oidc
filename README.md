@@ -173,6 +173,10 @@ with names, counts and source identities.
 `make verify-test-package KANDEV_TOOLING=/path/to/kandev/apps/backend` builds
 every declared platform with the pinned tooling checkout, generates internal
 checksums, checks the package inventory and runs the Kandev package verifier.
+The archive includes the retained MIT `LICENSE` notice, and `verify-package.sh`
+checks its pinned digest with the exact file inventory and internal checksums.
+Hosted validation compares the archive's `LICENSE` digest with the source and
+binds it into the sanitized evidence manifest.
 It writes the separate development artifact
 `.build/validation/kandev-plugin-oidc-0.1.0-validation.tar.gz` (available from
 `make -s validation-package-file`), never the signed `$(ARCHIVE)` path. It does
@@ -198,7 +202,9 @@ workspace is never accepted for production packaging or release evidence.
 
 Packaging requires a Kandev source checkout with `apps/backend` and `pluginsdk`
 at the exact `.kandev-tooling-ref` commit. It also requires the independently
-approved floor record. `make verify-package-host KANDEV_TOOLING=/path/to/apps/backend`
+approved floor record. Both release and validation archives include the
+retained `LICENSE` notice, and `verify-package.sh` verifies its pinned digest
+alongside the manifest, executable paths and internal checksums. `make verify-package-host KANDEV_TOOLING=/path/to/apps/backend`
 verifies the host platform; `make verify-package` verifies all declared
 platforms. Neither command publishes or stages artifacts.
 

@@ -102,6 +102,9 @@ test("workflow commands wire source pins, isolated GOWORK, gates and digest-boun
     "upload_dir=\"$RUNNER_TEMP/oidc-development-validation\"",
     "archive.sha256",
     "archive.metrics.json",
+    "license.sha256",
+    "source_license_sha256",
+    "archive_license_sha256",
     "compressed_bytes",
     "uncompressed_payload_bytes",
     "largest_regular_file_bytes",
@@ -124,6 +127,8 @@ test("workflow commands wire source pins, isolated GOWORK, gates and digest-boun
   assert.equal(archiveStep.env.GOWORK, "${{ runner.temp }}/oidc-dev/go.work");
   assert.equal(archiveStep.env.KANDEV_TOOLING, "${{ github.workspace }}/.oidc-core/apps/backend");
   assert.match(archiveStep.run, /GOWORK=off go run -trimpath \.\/cmd\/plugin-package-verify/);
+  assert.match(archiveStep.run, /tar -xOzf "\$archive" LICENSE \| sha256sum/);
+  assert.match(archiveStep.run, /test "\$archive_license_sha256" = "\$source_license_sha256"/);
   assert.match(archiveStep.run, /node scripts\/prepare-validation-upload\.mjs/);
   assert.match(archiveStep.run, /--destination-dir "\$upload_dir"/);
   assert.match(archiveStep.run, /--github-output "\$GITHUB_OUTPUT"/);

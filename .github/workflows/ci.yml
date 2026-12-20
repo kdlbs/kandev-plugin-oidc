@@ -166,6 +166,10 @@ jobs:
           make verify-test-package KANDEV_TOOLING="$KANDEV_TOOLING"
           archive="$(pwd)/$(make -s validation-package-file)"
           test -f "$archive"
+          source_license_sha256="$(sha256sum LICENSE | awk '{ print $1 }')"
+          archive_license_sha256="$(tar -xOzf "$archive" LICENSE | sha256sum | awk '{ print $1 }')"
+          test "$archive_license_sha256" = "$source_license_sha256"
+          printf '%s\n' "$archive_license_sha256" > "$OIDC_PROTOCOL_EVIDENCE_DIR/license.sha256"
           version="$(awk '$1 == "version:" {gsub(/"/, "", $2); print $2}' manifest.yaml)"
           verifier="$(cd "$KANDEV_TOOLING" && GOWORK=off go run -trimpath ./cmd/plugin-package-verify \
             -archive "$archive" -expected-kind plugin \
@@ -195,7 +199,7 @@ jobs:
           const evidenceFiles = [
             'protocol.json', 'no-match.json', 'negative-malformed-package-pass.json',
             'negative-invalid-action.json', 'package-verifier.json', 'archive.sha256',
-            'archive.name', 'archive.metrics.json', 'race.txt', 'node-tests.txt',
+            'archive.name', 'archive.metrics.json', 'license.sha256', 'race.txt', 'node-tests.txt',
           ];
           const reportHashes = Object.fromEntries(
             evidenceFiles.map((name) => [name, sha256(join(dir, name))]),
@@ -212,6 +216,8 @@ jobs:
           const archiveSha = readFileSync(join(dir, 'archive.sha256'), 'utf8').trim();
           const archiveName = readFileSync(join(dir, 'archive.name'), 'utf8').trim();
           const archiveMetrics = readReport('archive.metrics.json');
+          const licenseSha = readFileSync(join(dir, 'license.sha256'), 'utf8').trim();
+          if (!/^[a-f0-9]{64}$/.test(licenseSha)) throw new Error('invalid license digest');
           const manifest = {
             schema: 1,
             kind: 'development-source-pin-validation',
@@ -229,6 +235,7 @@ jobs:
               uncompressed_payload_bytes: archiveMetrics.uncompressed_payload_bytes,
               largest_regular_file_bytes: archiveMetrics.largest_regular_file_bytes,
               regular_file_count: archiveMetrics.regular_file_count,
+              license_notice: { path: 'LICENSE', sha256: licenseSha },
               release_size_limits: {
                 promotion_client_max_bytes: archiveMetrics.promotion_client_max_bytes,
                 compressed_within_promotion_client_cap: archiveMetrics.compressed_within_promotion_client_cap,
