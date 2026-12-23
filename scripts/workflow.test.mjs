@@ -89,6 +89,7 @@ test("workflow commands wire source, public SDK and tooling pins, GOWORK=off gat
     "HEAD:pluginsdk",
     ".kandev-tooling-ref",
     "GOWORK=off go list -m -f '{{.Version}}' github.com/kdlbs/kandev/pluginsdk",
+    "GOWORK=off go mod download github.com/kdlbs/kandev/pluginsdk",
     "GOWORK=off go list -m -f '{{.Dir}}' github.com/kdlbs/kandev/pluginsdk",
     "GOWORK=off go mod verify",
     "GOWORK=off go mod tidy -diff",
@@ -136,6 +137,10 @@ test("workflow commands wire source, public SDK and tooling pins, GOWORK=off gat
   assert.equal(raw.includes("OIDC_WORKSPACE"), false);
   assert.equal(/cat\s*>\s*[^\n]*go\.work/.test(raw), false);
   assert.equal(/GOWORK:\s*\$\{\{\s*runner\.temp/.test(raw), false);
+  assert.ok(
+    allRun.indexOf("GOWORK=off go mod download github.com/kdlbs/kandev/pluginsdk")
+      < allRun.indexOf("GOWORK=off go list -m -f '{{.Dir}}' github.com/kdlbs/kandev/pluginsdk"),
+  );
 
   const protocolStep = steps.find((step) => step.name === "Protocol result gate and negative controls");
   assert.equal(protocolStep.env.GOWORK, undefined);
