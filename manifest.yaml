@@ -1,14 +1,16 @@
 id: kandev-plugin-oidc
 api_version: 2
 version: "0.1.0"
+min_kandev_version: "0.110.0"
 display_name: OpenID Connect
 description: Sign in to Kandev through an OpenID Connect provider.
 author: kdlbs
 repo_url: https://github.com/kdlbs/kandev-plugin-oidc
 categories: ["connector"]
 
-# Set min_kandev_version from the independently verified release-team floor
-# before staging a candidate. The SDK's minimum does not open host SSO.
+# Declared from the verified public pluginsdk v0.10.0 Stable floor
+# (sdk-release.json host/minimum 0.110.0). Candidate staging still requires
+# the signed release-team floor record to match this manifest minimum.
 runtime:
   type: binary
   executables:
@@ -21,12 +23,7 @@ runtime:
 capabilities:
   auth: true
 
-webhooks:
-  - { key: login, method: GET, access: authenticated }
-  - { key: callback, method: GET, access: authenticated }
-
-auth_providers:
-  - { id: oidc, display_name: "OpenID Connect", initiate: login, callback: callback }
+auth_contract: 2
 
 config_schema:
   type: object
@@ -42,3 +39,27 @@ config_schema:
       type: string
       title: Client secret
       secret: true
+    extra_scopes:
+      type: string
+      title: Extra scopes
+      description: Optional space-separated provider scopes. openid, profile and email are always requested.
+      default: ""
+    group_source:
+      type: string
+      title: Group source
+      description: Claim source that returns the complete configured group set.
+      enum: ["id_token", "userinfo"]
+    group_coverage_confirmed:
+      type: boolean
+      title: Confirm group coverage
+      description: Confirm the selected source returns every group used by the binding's rules, including an empty set.
+      default: false
+  required: ["issuer", "client_id", "client_secret", "group_source"]
+  x-kandev-settings:
+    order:
+      - issuer
+      - client_id
+      - client_secret
+      - extra_scopes
+      - group_source
+      - group_coverage_confirmed
