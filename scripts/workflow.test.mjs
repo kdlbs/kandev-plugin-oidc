@@ -19,10 +19,18 @@ test("development workflow is read-only pull_request validation with pinned acti
   assert.equal(workflow.jobs.verify["timeout-minutes"], 30);
   assert.equal(workflow.jobs.verify["runs-on"], "ubuntu-latest");
   assert.equal(workflow.env.GOWORK, "off");
-  assert.equal(workflow.env.OIDC_CORE_SDK_COMMIT, "2414ef406edbf9efdad0f32394a96f1385e61e52");
-  assert.equal(workflow.env.OIDC_CORE_SDK_TREE, "1210d553e62977f38a6c7df9581153273931c180");
-  assert.equal(workflow.env.OIDC_TOOLING_REF, workflow.env.OIDC_CORE_SDK_COMMIT);
-  assert.equal(workflow.env.OIDC_SDK_IDENTITY, "development-source-2414ef406edb");
+  assert.equal(workflow.env.OIDC_TOOLING_REF, "2414ef406edbf9efdad0f32394a96f1385e61e52");
+  assert.equal(workflow.env.OIDC_TOOLING_PLUGINSDK_TREE, "1210d553e62977f38a6c7df9581153273931c180");
+  assert.equal(workflow.env.OIDC_SDK_IDENTITY, "pluginsdk/v0.10.0");
+  assert.equal(workflow.env.OIDC_SDK_VERSION, "0.10.0");
+  assert.equal(workflow.env.OIDC_SDK_HOST_RELEASE, "0.110.0");
+  assert.equal(workflow.env.OIDC_SDK_MIN_KANDEV_VERSION, "0.110.0");
+  assert.equal(
+    workflow.env.OIDC_SDK_RECORD_DIGEST,
+    "f675a9e47d8cdb6797bbe226b06416e4119d1cd8aaeaf5ab498a6f09d259701d",
+  );
+  assert.equal(workflow.env.OIDC_CORE_SDK_COMMIT, undefined);
+  assert.equal(workflow.env.OIDC_CORE_SDK_TREE, undefined);
   assert.equal(raw.includes("secrets."), false);
   assert.equal(raw.includes("workflow_call"), false);
   assert.equal(raw.includes("environment:"), false);
@@ -41,8 +49,8 @@ test("development workflow is read-only pull_request validation with pinned acti
   }
   assert.equal(checkouts[0].with.ref, "${{ github.event.pull_request.head.sha }}");
   assert.equal(checkouts[1].with.repository, "kdlbs/kandev");
-  assert.equal(checkouts[1].with.ref, "${{ env.OIDC_CORE_SDK_COMMIT }}");
-  assert.equal(checkouts[1].with.path, ".oidc-core");
+  assert.equal(checkouts[1].with.ref, "${{ env.OIDC_TOOLING_REF }}");
+  assert.equal(checkouts[1].with.path, ".oidc-tooling");
   assert.match(checkouts[1].with["sparse-checkout"], /apps\/backend/);
   assert.match(checkouts[1].with["sparse-checkout"], /pluginsdk/);
 
@@ -64,7 +72,7 @@ test("development workflow is read-only pull_request validation with pinned acti
     "github.event.pull_request.number",
     "github.workspace",
     "runner.temp",
-    "env.OIDC_CORE_SDK_COMMIT",
+    "env.OIDC_TOOLING_REF",
     "steps.archive.outputs.upload_archive",
   ]);
   assert.ok(expressions.length > 0);
@@ -73,16 +81,21 @@ test("development workflow is read-only pull_request validation with pinned acti
   }
 });
 
-test("workflow commands wire source pins, isolated GOWORK, gates and digest-bound evidence", () => {
+test("workflow commands wire source, public SDK and tooling pins, GOWORK=off gates and digest-bound evidence", () => {
   const scripts = steps.filter((step) => typeof step.run === "string").map((step) => step.run);
   const allRun = scripts.join("\n");
   for (const required of [
     "git rev-parse HEAD",
     "HEAD:pluginsdk",
     ".kandev-tooling-ref",
-    "go list -m -f '{{.Dir}}' github.com/kdlbs/kandev/pluginsdk",
-    "mkdir -p \"$WORKSPACE_DIR\"",
-    "cat > \"$WORKSPACE_DIR/go.work\"",
+    "GOWORK=off go list -m -f '{{.Version}}' github.com/kdlbs/kandev/pluginsdk",
+    "GOWORK=off go list -m -f '{{.Dir}}' github.com/kdlbs/kandev/pluginsdk",
+    "GOWORK=off go mod verify",
+    "GOWORK=off go mod tidy -diff",
+    "sdk-record.sha256",
+    "sdk_record_sha256",
+    "min_kandev_version",
+    "validation-only-public-sdk",
     "npm ci --ignore-scripts",
     "make check-format vet build",
     "scripts/verify-oidc-results.mjs",
@@ -117,15 +130,20 @@ test("workflow commands wire source pins, isolated GOWORK, gates and digest-boun
     assert.ok(allRun.includes(required), `workflow is missing ${required}`);
   }
   assert.equal(/make\s+-s\s+package-file\b/.test(allRun), false);
-  assert.equal(allRun.includes("go mod tidy"), false);
+  assert.equal(raw.includes("OIDC_CORE_SDK_COMMIT"), false);
+  assert.equal(raw.includes("OIDC_CORE_SDK_TREE"), false);
+  assert.equal(raw.includes("WORKSPACE_DIR"), false);
+  assert.equal(raw.includes("OIDC_WORKSPACE"), false);
+  assert.equal(/cat\s*>\s*[^\n]*go\.work/.test(raw), false);
+  assert.equal(/GOWORK:\s*\$\{\{\s*runner\.temp/.test(raw), false);
 
   const protocolStep = steps.find((step) => step.name === "Protocol result gate and negative controls");
-  assert.equal(protocolStep.env.GOWORK, "${{ runner.temp }}/oidc-dev/go.work");
+  assert.equal(protocolStep.env.GOWORK, undefined);
   assert.equal(protocolStep.env.OIDC_TEST_REPORT, "${{ runner.temp }}/oidc-protocol.jsonl");
   const archiveStep = steps.find((step) => step.name === "Validate development-only archive");
   assert.equal(archiveStep.id, "archive");
-  assert.equal(archiveStep.env.GOWORK, "${{ runner.temp }}/oidc-dev/go.work");
-  assert.equal(archiveStep.env.KANDEV_TOOLING, "${{ github.workspace }}/.oidc-core/apps/backend");
+  assert.equal(archiveStep.env.GOWORK, undefined);
+  assert.equal(archiveStep.env.KANDEV_TOOLING, "${{ github.workspace }}/.oidc-tooling/apps/backend");
   assert.match(archiveStep.run, /GOWORK=off go run -trimpath \.\/cmd\/plugin-package-verify/);
   assert.match(archiveStep.run, /tar -xOzf "\$archive" LICENSE \| sha256sum/);
   assert.match(archiveStep.run, /test "\$archive_license_sha256" = "\$source_license_sha256"/);

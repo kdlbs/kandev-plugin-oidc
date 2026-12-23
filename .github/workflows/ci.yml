@@ -7,10 +7,13 @@ concurrency:
   cancel-in-progress: true
 env:
   GOWORK: "off"
-  OIDC_CORE_SDK_COMMIT: 2414ef406edbf9efdad0f32394a96f1385e61e52
-  OIDC_CORE_SDK_TREE: 1210d553e62977f38a6c7df9581153273931c180
   OIDC_TOOLING_REF: 2414ef406edbf9efdad0f32394a96f1385e61e52
-  OIDC_SDK_IDENTITY: development-source-2414ef406edb
+  OIDC_TOOLING_PLUGINSDK_TREE: 1210d553e62977f38a6c7df9581153273931c180
+  OIDC_SDK_IDENTITY: pluginsdk/v0.10.0
+  OIDC_SDK_VERSION: "0.10.0"
+  OIDC_SDK_HOST_RELEASE: "0.110.0"
+  OIDC_SDK_MIN_KANDEV_VERSION: "0.110.0"
+  OIDC_SDK_RECORD_DIGEST: f675a9e47d8cdb6797bbe226b06416e4119d1cd8aaeaf5ab498a6f09d259701d
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -21,12 +24,12 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - name: Checkout approved core SDK and tooling commit
+      - name: Checkout pinned Kandev tooling commit
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: kdlbs/kandev
-          ref: ${{ env.OIDC_CORE_SDK_COMMIT }}
-          path: .oidc-core
+          ref: ${{ env.OIDC_TOOLING_REF }}
+          path: .oidc-tooling
           persist-credentials: false
           sparse-checkout: |
             apps/backend
@@ -38,47 +41,52 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - name: Verify source pins and prepare isolated workspace
+      - name: Verify plugin, public SDK and independent tooling pins
         env:
           PLUGIN_SHA: ${{ github.event.pull_request.head.sha }}
-          CORE_CHECKOUT: ${{ github.workspace }}/.oidc-core
-          WORKSPACE_DIR: ${{ runner.temp }}/oidc-dev
+          TOOLING_CHECKOUT: ${{ github.workspace }}/.oidc-tooling
+          OIDC_EVIDENCE_DIR: ${{ runner.temp }}/oidc-evidence
         run: |
           set -euo pipefail
           [[ "$PLUGIN_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$PLUGIN_SHA"
           test "$(cat .kandev-tooling-ref)" = "$OIDC_TOOLING_REF"
-          test "$OIDC_TOOLING_REF" = "$OIDC_CORE_SDK_COMMIT"
-          test "$(git -C "$CORE_CHECKOUT" rev-parse HEAD)" = "$OIDC_CORE_SDK_COMMIT"
-          test "$(git -C "$CORE_CHECKOUT" rev-parse HEAD:pluginsdk)" = "$OIDC_CORE_SDK_TREE"
-          test -z "$(git -C "$CORE_CHECKOUT" status --porcelain -- pluginsdk)"
+          test "$(git -C "$TOOLING_CHECKOUT" rev-parse HEAD)" = "$OIDC_TOOLING_REF"
+          test "$(git -C "$TOOLING_CHECKOUT" rev-parse HEAD:pluginsdk)" = "$OIDC_TOOLING_PLUGINSDK_TREE"
+          test -z "$(git -C "$TOOLING_CHECKOUT" status --porcelain -- apps/backend pluginsdk)"
           test ! -e go.work
+          test ! -e go.work.sum
           test -z "$(git status --porcelain --untracked-files=no)"
-          mkdir -p "$WORKSPACE_DIR"
-          cat > "$WORKSPACE_DIR/go.work" <<EOF
-          go 1.26.0
+          test "$(GOWORK=off go list -m -f '{{.Version}}' github.com/kdlbs/kandev/pluginsdk)" = "v$OIDC_SDK_VERSION"
+          test -z "$(GOWORK=off go list -m -f '{{if .Replace}}local-replace{{end}}' github.com/kdlbs/kandev/pluginsdk)"
+          sdk_dir="$(GOWORK=off go list -m -f '{{.Dir}}' github.com/kdlbs/kandev/pluginsdk)"
+          test "$sdk_dir" = "$(go env GOMODCACHE)/github.com/kdlbs/kandev/pluginsdk@v$OIDC_SDK_VERSION"
+          sdk_record_sha256="$(sha256sum "$sdk_dir/sdk-release.json" | awk '{ print $1 }')"
+          test "$sdk_record_sha256" = "$OIDC_SDK_RECORD_DIGEST"
+          GOWORK=off go mod verify
+          mkdir -p "$OIDC_EVIDENCE_DIR"
+          printf '%s\n' "$sdk_record_sha256" > "$OIDC_EVIDENCE_DIR/sdk-record.sha256"
+          node --input-type=module - "$sdk_dir/sdk-release.json" <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
 
-          use (
-            $GITHUB_WORKSPACE
-            $CORE_CHECKOUT/pluginsdk
-          )
-          EOF
-          resolved="$(GOWORK="$WORKSPACE_DIR/go.work" go list -m -f '{{.Dir}}' github.com/kdlbs/kandev/pluginsdk)"
-          test "$resolved" = "$CORE_CHECKOUT/pluginsdk"
-          test -z "$(git status --porcelain --untracked-files=no)"
-          printf 'OIDC_WORKSPACE=%s\n' "$WORKSPACE_DIR/go.work" >> "$GITHUB_ENV"
-          printf 'OIDC_KANDEV_TOOLING=%s\n' "$CORE_CHECKOUT/apps/backend" >> "$GITHUB_ENV"
+          const record = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          assert.equal(record.schema_version, 1);
+          assert.equal(record.sdk_version, process.env.OIDC_SDK_VERSION);
+          assert.equal(record.host_release, process.env.OIDC_SDK_HOST_RELEASE);
+          assert.equal(record.min_kandev_version, process.env.OIDC_SDK_MIN_KANDEV_VERSION);
+          assert.deepEqual(record.api_versions, [1, 2]);
+          JS
+          printf 'OIDC_KANDEV_TOOLING=%s\n' "$TOOLING_CHECKOUT/apps/backend" >> "$GITHUB_ENV"
           printf 'PLUGIN_SHA=%s\n' "$PLUGIN_SHA" >> "$GITHUB_ENV"
       - run: npm ci --ignore-scripts
       - name: Formatting, vet and build
-        env:
-          GOWORK: ${{ runner.temp }}/oidc-dev/go.work
         run: |
           set -euo pipefail
+          GOWORK=off go mod tidy -diff
           make check-format vet build
       - name: Protocol result gate and negative controls
         env:
-          GOWORK: ${{ runner.temp }}/oidc-dev/go.work
           OIDC_TEST_REPORT: ${{ runner.temp }}/oidc-protocol.jsonl
           OIDC_PROTOCOL_EVIDENCE_DIR: ${{ runner.temp }}/oidc-evidence
           PLUGIN_SHA: ${{ github.event.pull_request.head.sha }}
@@ -142,7 +150,6 @@ jobs:
           JS
       - name: Final-source race suite
         env:
-          GOWORK: ${{ runner.temp }}/oidc-dev/go.work
           OIDC_PROTOCOL_EVIDENCE_DIR: ${{ runner.temp }}/oidc-evidence
         run: |
           set -euo pipefail
@@ -158,8 +165,7 @@ jobs:
       - name: Validate development-only archive
         id: archive
         env:
-          GOWORK: ${{ runner.temp }}/oidc-dev/go.work
-          KANDEV_TOOLING: ${{ github.workspace }}/.oidc-core/apps/backend
+          KANDEV_TOOLING: ${{ github.workspace }}/.oidc-tooling/apps/backend
           OIDC_PROTOCOL_EVIDENCE_DIR: ${{ runner.temp }}/oidc-evidence
         run: |
           set -euo pipefail
@@ -199,7 +205,8 @@ jobs:
           const evidenceFiles = [
             'protocol.json', 'no-match.json', 'negative-malformed-package-pass.json',
             'negative-invalid-action.json', 'package-verifier.json', 'archive.sha256',
-            'archive.name', 'archive.metrics.json', 'license.sha256', 'race.txt', 'node-tests.txt',
+            'archive.name', 'archive.metrics.json', 'license.sha256', 'sdk-record.sha256',
+            'race.txt', 'node-tests.txt',
           ];
           const reportHashes = Object.fromEntries(
             evidenceFiles.map((name) => [name, sha256(join(dir, name))]),
@@ -218,16 +225,24 @@ jobs:
           const archiveMetrics = readReport('archive.metrics.json');
           const licenseSha = readFileSync(join(dir, 'license.sha256'), 'utf8').trim();
           if (!/^[a-f0-9]{64}$/.test(licenseSha)) throw new Error('invalid license digest');
+          const sdkRecordSha = readFileSync(join(dir, 'sdk-record.sha256'), 'utf8').trim();
+          if (sdkRecordSha !== process.env.OIDC_SDK_RECORD_DIGEST) throw new Error('SDK record digest mismatch');
           const manifest = {
             schema: 1,
-            kind: 'development-source-pin-validation',
+            kind: 'validation-only-public-sdk',
             repository: process.env.GITHUB_REPOSITORY,
             plugin_sha: process.env.PLUGIN_SHA,
-            core_sdk_commit: process.env.OIDC_CORE_SDK_COMMIT,
-            core_sdk_tree: process.env.OIDC_CORE_SDK_TREE,
+            gowork: 'off',
+            sdk: {
+              module: 'github.com/kdlbs/kandev/pluginsdk',
+              identity: process.env.OIDC_SDK_IDENTITY,
+              version: `v${process.env.OIDC_SDK_VERSION}`,
+              host_release: process.env.OIDC_SDK_HOST_RELEASE,
+              min_kandev_version: process.env.OIDC_SDK_MIN_KANDEV_VERSION,
+              record_digest: sdkRecordSha,
+            },
             tooling_ref: process.env.OIDC_TOOLING_REF,
-            sdk_identity: process.env.OIDC_SDK_IDENTITY,
-            isolated_gowork: 'runner-temp-workspace',
+            tooling_pluginsdk_tree: process.env.OIDC_TOOLING_PLUGINSDK_TREE,
             archive: {
               name: archiveName,
               sha256: archiveSha,

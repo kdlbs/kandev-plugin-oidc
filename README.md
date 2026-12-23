@@ -107,45 +107,38 @@ claims. A missing or uncertain provider result keeps that provider pending.
 Use Go 1.26 and Node 24. The adapter and tests reuse the imported Go OIDC/OAuth
 libraries, bounded in-memory attempt store and disposable HTTPS IdP fixture.
 
-### Approved development-only SDK source pin
+### Verified public SDK and compatibility
 
-Standalone development may use the approved task-external source workspace
-instead of a published SDK module. The pin is:
+The adapter builds with the published Go module
+`github.com/kdlbs/kandev/pluginsdk v0.10.0` and `GOWORK=off` without a
+workspace or local module replacement. The immutable `pluginsdk/v0.10.0`
+Stable release maps its `pluginsdk/sdk-release.json` record to host release
+`0.110.0` and declares `min_kandev_version` `0.110.0`. The record SHA-256 is
+`f675a9e47d8cdb6797bbe226b06416e4119d1cd8aaeaf5ab498a6f09d259701d`
+from source commit `a7cdfb9b4da941f5ae7008bbde3943a733da85f0`; its signed tag
+and detached `plugin-sdk-0.10.0.receipt.json` verify with the Kandev release
+key fingerprint `FFB03BCD68F5BCBBD2D1767A84EAB9CE3B8EF52F`.
 
-- Kandev commit `2414ef406edbf9efdad0f32394a96f1385e61e52`
-- `pluginsdk` tree `1210d553e62977f38a6c7df9581153273931c180`
-- External workspace `.oidc-dev/go.work` in the task workspace, outside both
-  repositories, used with explicit `GOWORK`:
-
-```bash
-export GOWORK=/path/to/task/.oidc-dev/go.work
-```
-
-Before each proof verify the Kandev revision, clean SDK tree and resolved module
-directory:
+Verify the public module and dependency integrity before packaging:
 
 ```bash
-git -C /path/to/kandev rev-parse HEAD
-git -C /path/to/kandev rev-parse HEAD:pluginsdk
-git -C /path/to/kandev status --porcelain -- pluginsdk
-go list -m -f '{{.Dir}}' github.com/kdlbs/kandev/pluginsdk
+GOWORK=off go list -m -f '{{.Version}} {{.Dir}}' github.com/kdlbs/kandev/pluginsdk
+GOWORK=off go mod verify
+GOWORK=off go mod tidy -diff
 ```
 
-Never commit the workspace, a local module replacement or a placeholder SDK
-version. This pin is reproducible development evidence and is distinct from
-release evidence. Before accepting a distributable standalone package, switch
-to the verified public compatible Go module with `GOWORK=off`, stamp the
-approved `min_kandev_version`, and rerun the checks. The published compatible
-SDK and stamped minimum remain mandatory for a distributable package, official
-compatibility or release. Host production changes remain outside this
-repository.
+The manifest declares `min_kandev_version: "0.110.0"` from that verified SDK
+release. Never commit a workspace, a local module replacement or a placeholder
+SDK version. Production staging still requires the release-team signed floor
+record to match the manifest minimum; published SDK metadata does not bypass
+that gate. Host production changes remain outside this repository.
 
 ### Focused checks
 
 ```bash
-go mod tidy -diff
+GOWORK=off go mod tidy -diff
 make check-format vet build
-go test -trimpath -count=1 ./server
+GOWORK=off go test -trimpath -count=1 ./server
 node --test scripts/*.test.mjs
 ```
 
@@ -157,10 +150,10 @@ unknown actions and malformed test values, and keeps raw output and private
 values out of the sanitized report:
 
 ```bash
-package="$(go list -f '{{.ImportPath}}' ./server)"
-go test -trimpath -count=1 -json -run '^TestOIDCExchange$' ./server > protocol.jsonl
+package="$(GOWORK=off go list -f '{{.ImportPath}}' ./server)"
+GOWORK=off go test -trimpath -count=1 -json -run '^TestOIDCExchange$' ./server > protocol.jsonl
 node scripts/verify-oidc-results.mjs --package "$package" --jsonl protocol.jsonl --report protocol.json
-go test -trimpath -count=1 -json -run '^$' ./server > no-match.jsonl
+GOWORK=off go test -trimpath -count=1 -json -run '^$' ./server > no-match.jsonl
 node scripts/verify-oidc-results.mjs --package "$package" --jsonl no-match.jsonl --report no-match.json
 ```
 
@@ -171,8 +164,9 @@ with names, counts and source identities.
 ### Validation-only package check
 
 `make verify-test-package KANDEV_TOOLING=/path/to/kandev/apps/backend` builds
-every declared platform with the pinned tooling checkout, generates internal
-checksums, checks the package inventory and runs the Kandev package verifier.
+every declared platform with `GOWORK=off` against the verified public SDK and
+pinned tooling checkout, generates internal checksums, checks the package
+inventory and runs the Kandev package verifier.
 The archive includes the retained MIT `LICENSE` notice, and `verify-package.sh`
 checks its pinned digest with the exact file inventory and internal checksums.
 Hosted validation compares the archive's `LICENSE` digest with the source and
@@ -196,24 +190,27 @@ Production packaging (`package`, `package-host`, `verify-package`,
 `verify-package-host`) fails closed if a Go workspace is active, if a
 repository `go.work` is present or if `go.mod` declares a local replacement.
 It builds plugin binaries with `GOWORK=off` against the verified public Go SDK
-in `go.mod`, uses the exact pinned tooling checkout and verifies the signed
-floor before writing the signed archive path. The development source-pin
-workspace is never accepted for production packaging or release evidence.
+in `go.mod`, uses the exact tooling checkout pinned independently in
+`.kandev-tooling-ref` (`2414ef406edbf9efdad0f32394a96f1385e61e52`), and
+verifies the signed floor before writing the signed archive path. No Go
+workspace is accepted for packaging or release evidence.
 
 Packaging requires a Kandev source checkout with `apps/backend` and `pluginsdk`
 at the exact `.kandev-tooling-ref` commit. It also requires the independently
 approved floor record. Both release and validation archives include the
 retained `LICENSE` notice, and `verify-package.sh` verifies its pinned digest
-alongside the manifest, executable paths and internal checksums. `make verify-package-host KANDEV_TOOLING=/path/to/apps/backend`
+alongside the manifest, executable paths and internal checksums. Go builds use
+`-trimpath -ldflags='-s -w'` so the five declared platform binaries stay within
+the existing promotion size cap without dropping any platform. `make verify-package-host KANDEV_TOOLING=/path/to/apps/backend`
 verifies the host platform; `make verify-package` verifies all declared
 platforms. Neither command publishes or stages artifacts.
 
 ## Candidate staging
 
-The manifest has no production minimum until the release team supplies the
-signed floor. Set `min_kandev_version` to the exact approved first Stable
-release enabling production v2 sign-in. Do not use the SDK baseline as an SSO
-floor.
+The manifest declares `min_kandev_version: "0.110.0"` from the verified public
+`pluginsdk/v0.10.0` Stable floor. Candidate staging still requires the release
+team's signed floor record whose `firstStableVersion` matches that minimum; do
+not change `min_kandev_version` without the matching approved floor record.
 
 The protected private staging repository calls `.github/workflows/candidate.yml`
 at an approved workflow SHA and supplies the exact source SHA in

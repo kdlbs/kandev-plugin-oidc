@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -10,10 +10,13 @@ const manifest = parse(readFileSync(join(root, "manifest.yaml"), "utf8"));
 const readme = readFileSync(join(root, "README.md"), "utf8");
 const license = readFileSync(join(root, "LICENSE"));
 const makefile = readFileSync(join(root, "Makefile"), "utf8");
+const goMod = readFileSync(join(root, "go.mod"), "utf8");
+const toolingRef = readFileSync(join(root, ".kandev-tooling-ref"), "utf8").trim();
 
 test("manifest declares the official typed binary adapter without legacy auth", () => {
   assert.equal(manifest.id, "kandev-plugin-oidc");
   assert.equal(manifest.api_version, 2);
+  assert.equal(manifest.min_kandev_version, "0.110.0");
   assert.equal(manifest.author, "kdlbs");
   assert.equal(manifest.repo_url, "https://github.com/kdlbs/kandev-plugin-oidc");
   assert.equal(manifest.capabilities?.auth, true);
@@ -28,6 +31,13 @@ test("manifest declares the official typed binary adapter without legacy auth", 
     "darwin-arm64": "server/plugin-darwin-arm64",
     "windows-amd64": "server/plugin-windows-amd64.exe",
   });
+});
+
+test("public SDK dependency is pinned without workspace or local replacement", () => {
+  assert.match(goMod, /^\s*github\.com\/kdlbs\/kandev\/pluginsdk v0\.10\.0$/m);
+  assert.equal(/^\s*replace\s/m.test(goMod), false);
+  assert.equal(existsSync(join(root, "go.work")), false);
+  assert.equal(existsSync(join(root, "go.work.sum")), false);
 });
 
 test("settings schema exposes scopes, explicit group source and coverage confirmation", () => {
@@ -64,9 +74,18 @@ test("license, attribution and setup guidance remain intact", () => {
     assert.ok(readme.includes(credit), `README must credit ${credit}`);
   }
   assert.ok(readme.includes("/api/v1/sso/<binding>/callback"));
-  assert.ok(readme.includes("2414ef406edbf9efdad0f32394a96f1385e61e52"));
-  assert.ok(readme.includes("1210d553e62977f38a6c7df9581153273931c180"));
-  assert.ok(readme.includes("GOWORK=off"));
+  for (const expected of [
+    "pluginsdk/v0.10.0",
+    "0.110.0",
+    "a7cdfb9b4da941f5ae7008bbde3943a733da85f0",
+    "f675a9e47d8cdb6797bbe226b06416e4119d1cd8aaeaf5ab498a6f09d259701d",
+    "FFB03BCD68F5BCBBD2D1767A84EAB9CE3B8EF52F",
+    "2414ef406edbf9efdad0f32394a96f1385e61e52",
+    "GOWORK=off",
+  ]) {
+    assert.ok(readme.includes(expected), `README must document ${expected}`);
+  }
+  assert.equal(readme.includes(".oidc-dev/go.work"), false);
   assert.ok(readme.includes("Provider qualification results are"));
   assert.equal(
     readme.includes("/api/v1/auth/sso/callback/kandev-plugin-oidc/oidc"),
@@ -83,11 +102,17 @@ test("development packaging is separate from production release controls", () =>
   );
   assert.ok(makefile.includes("validation-package-file:"));
   assert.ok(makefile.includes("package package-host: check-release-workspace check-tooling check-floor"));
+  assert.ok(makefile.includes("verify-test-package: check-release-workspace check-tooling"));
   assert.ok(makefile.includes("check-release-workspace:"));
   assert.ok(makefile.includes("go env GOWORK"));
   assert.ok(makefile.includes("local Go module replacements"));
+  assert.equal(toolingRef, "2414ef406edbf9efdad0f32394a96f1385e61e52");
   assert.equal((makefile.match(/cp manifest\.yaml LICENSE "\$\$stage\/"/g) ?? []).length, 2);
-  assert.match(makefile, /GOARCH="\$\$\{platform#\*-\}" GOWORK=off \\\n\s+go build -trimpath/);
+  assert.match(makefile, /^build:\n\tGOWORK=off go build -trimpath -ldflags='-s -w'/m);
+  assert.match(makefile, /^test:\n\tGOWORK=off go test \.\/\.\.\./m);
+  assert.match(makefile, /^vet:\n\tGOWORK=off go vet \.\/\.\.\./m);
+  assert.match(makefile, /GOARCH="\$\$\{platform#\*-\}" GOWORK=off \\\n\s+go build -trimpath -ldflags='-s -w'/);
+  assert.equal((makefile.match(/go build -trimpath -ldflags='-s -w'/g) ?? []).length, 3);
   const devSection = makefile.slice(
     makefile.indexOf("verify-test-package:"),
     makefile.indexOf("package-file:"),

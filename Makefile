@@ -8,14 +8,14 @@ DEV_ARCHIVE := .build/validation/$(BIN)-$(VERSION)-validation.tar.gz
 KANDEV_TOOLING ?= $(CURDIR)/.build/kandev-tooling/apps/backend
 
 build:
-	go build -trimpath -o bin/$(BIN) ./server
+	GOWORK=off go build -trimpath -ldflags='-s -w' -o bin/$(BIN) ./server
 
 test:
-	go test ./...
+	GOWORK=off go test ./...
 	node --test scripts/*.test.mjs
 
 vet:
-	go vet ./...
+	GOWORK=off go vet ./...
 
 check-format:
 	@test -z "$$(gofmt -l server)" || { gofmt -l server; exit 1; }
@@ -30,7 +30,7 @@ check-floor:
 check-release-workspace:
 	@resolved="$$(go env GOWORK)" || exit 1; \
 		if [ -n "$$resolved" ] && [ "$$resolved" != "off" ]; then \
-			echo "Production packaging requires GOWORK=off and no development workspace (resolved GOWORK=$$resolved)" >&2; \
+			echo "Packaging requires GOWORK=off without a development workspace (resolved GOWORK=$$resolved)" >&2; \
 			exit 1; \
 		fi
 	@if [ -e go.work ] || [ -e go.work.sum ]; then \
@@ -52,7 +52,7 @@ package package-host: check-release-workspace check-tooling check-floor
 		for platform in $$platforms; do \
 			ext=''; [ "$${platform%-*}" != windows ] || ext='.exe'; \
 			CGO_ENABLED=0 GOOS="$${platform%-*}" GOARCH="$${platform#*-}" GOWORK=off \
-				go build -trimpath -o "$$stage/server/plugin-$$platform$$ext" ./server; \
+				go build -trimpath -ldflags='-s -w' -o "$$stage/server/plugin-$$platform$$ext" ./server; \
 		done; \
 		cd "$(KANDEV_TOOLING)" && GOWORK=off go run ./cmd/plugin-pack -dir "$$stage" -out "$(CURDIR)/$(ARCHIVE)" $$host
 
@@ -65,14 +65,14 @@ verify-package-host: package-host
 		tar -xzf "$(ARCHIVE)" -C "$$tmp"; \
 		sh scripts/verify-package.sh "$$tmp" host "$$(go env GOOS)-$$(go env GOARCH)"
 
-verify-test-package: check-tooling
+verify-test-package: check-release-workspace check-tooling
 	@set -eu; \
 		stage="$$(mktemp -d)"; trap 'rm -rf "$$stage"' EXIT; \
 		mkdir "$$stage/server" "$$stage/verify"; cp manifest.yaml LICENSE "$$stage/"; \
 		for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64; do \
 			ext=''; [ "$${platform%-*}" != windows ] || ext='.exe'; \
-			CGO_ENABLED=0 GOOS="$${platform%-*}" GOARCH="$${platform#*-}" \
-				go build -trimpath -o "$$stage/server/plugin-$$platform$$ext" ./server; \
+			CGO_ENABLED=0 GOOS="$${platform%-*}" GOARCH="$${platform#*-}" GOWORK=off \
+				go build -trimpath -ldflags='-s -w' -o "$$stage/server/plugin-$$platform$$ext" ./server; \
 		done; \
 		(cd "$(KANDEV_TOOLING)" && GOWORK=off go run -trimpath ./cmd/plugin-pack -dir "$$stage" -out "$(CURDIR)/$(DEV_ARCHIVE)"); \
 		tar -xzf "$(DEV_ARCHIVE)" -C "$$stage/verify"; \

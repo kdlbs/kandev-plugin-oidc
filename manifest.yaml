@@ -1,14 +1,16 @@
 id: kandev-plugin-oidc
 api_version: 2
 version: "0.1.0"
+min_kandev_version: "0.110.0"
 display_name: OpenID Connect
 description: Sign in to Kandev through an OpenID Connect provider.
 author: kdlbs
 repo_url: https://github.com/kdlbs/kandev-plugin-oidc
 categories: ["connector"]
 
-# Set min_kandev_version from the independently verified release-team floor
-# before staging a candidate. The SDK's minimum does not open host SSO.
+# Declared from the verified public pluginsdk v0.10.0 Stable floor
+# (sdk-release.json host/minimum 0.110.0). Candidate staging still requires
+# the signed release-team floor record to match this manifest minimum.
 runtime:
   type: binary
   executables:
