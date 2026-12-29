@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/coreos/go-oidc/v3 v3.21.0
-	github.com/kdlbs/kandev/pluginsdk v0.1.0
+	github.com/kdlbs/kandev/pluginsdk v0.10.0
 	github.com/stretchr/testify v1.11.1
 	golang.org/x/oauth2 v0.38.0
 )

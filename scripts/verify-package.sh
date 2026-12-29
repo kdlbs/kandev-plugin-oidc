@@ -13,9 +13,10 @@ fi
 package_dir=$1
 mode=$2
 host_platform=${3-}
+accepted_license_sha256=0d0caa55f91212b3944ce75243dc580dfe0b8f03c81c734903fc67ff28f56b99
 [ -d "$package_dir" ] || fail "package directory not found: $package_dir"
 
-for required in manifest.yaml checksums.txt; do
+for required in manifest.yaml LICENSE checksums.txt; do
 	[ -f "$package_dir/$required" ] || fail "missing required file: $required"
 done
 
@@ -82,7 +83,7 @@ forbidden_path=$(find "$package_dir" \
 	-print -quit)
 [ -z "$forbidden_path" ] || fail "forbidden recipe or development path: ${forbidden_path#"$package_dir"/}"
 
-expected_files=$(printf '%s\n' manifest.yaml checksums.txt $executable_paths | LC_ALL=C sort)
+expected_files=$(printf '%s\n' manifest.yaml LICENSE checksums.txt $executable_paths | LC_ALL=C sort)
 actual_files=$(cd "$package_dir" && find . -type f -print | sed 's#^\./##' | LC_ALL=C sort)
 [ "$actual_files" = "$expected_files" ] || {
 	printf 'unexpected package file inventory\nexpected:\n%s\nfound:\n%s\n' "$expected_files" "$actual_files" >&2
@@ -95,13 +96,16 @@ checksum_entries=$(awk '
 	END { if (NR == 0 || invalid) exit 1 }
 ' "$package_dir/checksums.txt") || fail 'checksums.txt has invalid lines'
 checksum_files=$(printf '%s\n' "$checksum_entries" | LC_ALL=C sort)
-expected_checksum_files=$(printf '%s\n' manifest.yaml $executable_paths | LC_ALL=C sort)
+expected_checksum_files=$(printf '%s\n' manifest.yaml LICENSE $executable_paths | LC_ALL=C sort)
 [ "$checksum_files" = "$expected_checksum_files" ] || fail 'checksums.txt does not list every package file exactly once'
 
 if command -v sha256sum >/dev/null 2>&1; then
 	(cd "$package_dir" && sha256sum -c checksums.txt) || fail 'checksum verification failed'
+	license_sha256=$(cd "$package_dir" && sha256sum LICENSE | awk '{ print $1 }')
 elif command -v shasum >/dev/null 2>&1; then
 	(cd "$package_dir" && shasum -a 256 -c checksums.txt) || fail 'checksum verification failed'
+	license_sha256=$(cd "$package_dir" && shasum -a 256 LICENSE | awk '{ print $1 }')
 else
 	fail 'sha256sum or shasum is required'
 fi
+[ "$license_sha256" = "$accepted_license_sha256" ] || fail 'LICENSE notice does not match the retained MIT notice'
